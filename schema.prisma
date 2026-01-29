@@ -1,0 +1,369 @@
+// AKASHA YOGA ACADEMY - SINGLE BOX DATABASE
+// Prisma Schema for PostgreSQL
+// Replaces: Streak CRM, Wix Labels manual sync, Mailchimp compliance tracking
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// CORE USER/STUDENT MODEL
+// ============================================
+model Student {
+  id                String   @id @default(cuid())
+  email             String   @unique
+  firstName         String?
+  lastName          String?
+  phoneNumber       String?
+
+  // Relations
+  studentLabels     StudentLabel[]
+  leadStatusHistory  LeadStatusHistory[]
+  enrollments       Enrollment[]
+  payments          Payment[]
+  notes             Note[]
+
+  // Lead Status (replaces Streak CRM pipeline stages)
+  leadStatus        LeadStatus @default(INQUIRY)
+  leadSource        String?  // "wix", "referral", "instagram", etc.
+
+  // Compliance Status (from Mailchimp SOP)
+  complianceStatus  ComplianceStatus @default(PENDING)
+  complianceNotes   String?
+  lastComplianceCheck DateTime?
+
+  // Timestamps
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@map("students")
+}
+
+enum LeadStatus {
+  INQUIRY           // Initial contact
+  QUALIFIED         // Responded, showing interest
+  CONSULT_SCHEDULED // Meeting booked
+  CONSULT_COMPLETED // Consult done
+  PROPOSAL_SENT     // Pricing provided
+  PAYMENT_PENDING   // Committed to join
+  ENROLLED          // Active student
+  GRADUATED         // Completed 365-day cycle
+  INACTIVE          // Disengaged
+  LOST              // Declined/no response
+}
+
+enum ComplianceStatus {
+  PENDING           // New lead, not checked
+  COMPLIANT         // Safe to email/marketing
+  OPTED_OUT         // Unsubscribed
+  BOUNCED           // Email invalid
+  COMPLIANCE_REVIEW // Flagged for manual review
+}
+
+// ============================================
+// LABEL/TAG SYSTEM (Replaces Wix Labels)
+// ============================================
+model Label {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  color       String?  // Hex color for UI
+  description String?
+  category    LabelCategory @default(MISC)
+  createdAt   DateTime @default(now())
+
+  studentLabels StudentLabel[]
+
+  @@map("labels")
+}
+
+enum LabelCategory {
+  LEAD_SOURCE
+  INTEREST_LEVEL
+  COURSE_PREFERENCE
+  YOGA_EXPERIENCE
+  REFERRAL_TYPE
+  MISC
+}
+
+// Junction table for many-to-many labels
+model StudentLabel {
+  id         String   @id @default(cuid())
+  studentId  String
+  labelId    String
+  assignedAt DateTime @default(now())
+  assignedBy String? // Admin who assigned
+
+  student    Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  label      Label   @relation(fields: [labelId], references: [id], onDelete: Cascade)
+
+  @@unique([studentId, labelId])
+  @@map("student_labels")
+}
+
+// ============================================
+// LEAD STATUS HISTORY (Replaces Streak Timeline)
+// ============================================
+model LeadStatusHistory {
+  id             String   @id @default(cuid())
+  studentId      String
+  previousStatus LeadStatus?
+  newStatus      LeadStatus
+  reason         String?  // Why status changed
+  createdAt      DateTime @default(now())
+  changedBy      String?  // Admin name
+
+  student        Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@map("lead_status_history")
+}
+
+// ============================================
+// COURSE CATALOG
+// ============================================
+model Course {
+  id          String   @id @default(cuid())
+  name        String
+  sku         String   @unique // "YTT-200", "YTT-300", "AYUR-100"
+  description String?
+
+  // Pricing fields for $649 filter logic
+  basePrice   Decimal  @db.Decimal(10, 2)
+  salePrice   Decimal? @db.Decimal(10, 2)
+  isActive    Boolean  @default(true)
+
+  // Course metadata
+  durationDays Int     @default(365) // Typically 365 days
+  maxStudents  Int?
+  currentEnrollment Int @default(0)
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  enrollments Enrollment[]
+
+  @@map("courses")
+}
+
+// ============================================
+// ENROLLMENT (Core Student Journey)
+// ============================================
+model Enrollment {
+  id          String   @id @default(cuid())
+  studentId   String
+  courseId    String
+
+  // Auto-calculated expiration logic
+  enrolledAt  DateTime @default(now())
+  expiresAt   DateTime // Computed: enrolledAt + 365 days
+
+  // Enrollment status
+  status      EnrollmentStatus @default(ACTIVE)
+  paymentPlan PaymentPlanType?
+
+  // Progress tracking
+  modulesCompleted Int @default(0)
+  totalModules     Int @default(0)
+  lastProgressAt   DateTime?
+
+  moduleProgress ModuleProgress[]
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  student     Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  course      Course  @relation(fields: [courseId], references: [id], onDelete: Cascade)
+
+  // Ensure one active enrollment per student per course
+  @@unique([studentId, courseId])
+  @@map("enrollments")
+}
+
+enum EnrollmentStatus {
+  ACTIVE
+  PAUSED
+  COMPLETED
+  EXPIRED
+  CANCELLED
+  REFUNDED
+}
+
+enum PaymentPlanType {
+  FULL_UPFRONT    // One-time payment
+  THREE_MONTH     // $649 split over 3 months
+  SIX_MONTH       // Extended plan
+  CUSTOM          // Special arrangement
+}
+
+// ============================================
+// MODULE PROGRESS (Student Course Progress)
+// ============================================
+model ModuleProgress {
+  id            String   @id @default(cuid())
+  enrollmentId  String
+  moduleId      String   // References course module (could be external ID)
+
+  watchedSeconds Int     @default(0)
+  totalSeconds   Int
+  progress       Int     @default(0) // 0-100
+  completed      Boolean  @default(false)
+  completedAt    DateTime?
+
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  enrollment     Enrollment @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
+
+  @@unique([enrollmentId, moduleId])
+  @@map("module_progress")
+}
+
+// ============================================
+// PAYMENT TRACKING (PayPal Integration)
+// ============================================
+model Payment {
+  id              String   @id @default(cuid())
+  studentId       String
+  enrollmentId    String?
+
+  // PayPal transaction tracking
+  paypalTransactionId String? @unique
+  paypalOrderId      String?
+  paypalSubscriptionId String? // For recurring payments
+
+  // Payment details
+  amount          Decimal  @db.Decimal(10, 2)
+  currency        String   @default("USD")
+  status          PaymentStatus @default(PENDING)
+
+  // Payment cycle tracking (for 3-month plans)
+  cycleNumber     Int?     // 1, 2, 3 for quarterly payments
+  totalCycles     Int?     // Total expected cycles
+
+  // Metadata
+  paymentMethod   String   @default("paypal")
+  paymentFor      String?  // "YTT-200 Deposit", "Month 2", etc.
+  notes           String?
+
+  processedAt     DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  student         Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@map("payments")
+}
+
+enum PaymentStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  REFUNDED
+  PARTIALLY_REFUNDED
+}
+
+// ============================================
+// NOTES & INTERACTIONS (Replaces Streak Notes)
+// ============================================
+model Note {
+  id          String   @id @default(cuid())
+  studentId   String
+
+  content     String   @db.Text
+  noteType    NoteType @default(GENERAL)
+  isPrivate   Boolean  @default(false) // Hide from student portal
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  createdBy   String?  // Admin name
+
+  student     Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@map("notes")
+}
+
+enum NoteType {
+  GENERAL
+  CALL_LOG
+  EMAIL_LOG
+  CONSULTATION
+  PAYMENT_DISCUSSION
+  COMPLIANCE_NOTE
+  SUPPORT_TICKET
+}
+
+// ============================================
+// VECTOR STORAGE (For RAG / NotebookLM)
+// ============================================
+model MateriaVector {
+  id          String   @id @default(cuid())
+
+  // Content reference
+  title       String
+  content     String   @db.Text
+  sourceType  VectorSourceType
+  sourceUrl   String?
+
+  // Vector embedding (use pgvector extension)
+  embedding   Unsupported("vector(768)")? // Gemini embeddings (text-embedding-004)
+  embeddingId String? // Alternative: store in Pinecone/Weaviate
+
+  // Metadata for retrieval
+  metadata    Json?    // Flexible metadata for filtering
+  tags        String[] // Search tags
+
+  // Access control
+  isPublic    Boolean  @default(false)
+  allowedRoles String[] @default([])
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("materia_vectors")
+}
+
+enum VectorSourceType {
+  COURSE_MATERIAL
+  SOP_DOCUMENT
+  YOGA_SCRIPT
+  FAQ_ENTRY
+  EMAIL_TEMPLATE
+  VIDEO_TRANSCRIPT
+  AYURVEDA_TEXT
+  PHILOSOPHY_NOTE
+}
+
+// ============================================
+// AUTOMATED WORKFLOWS (Future-Proofing)
+// ============================================
+model AutomationRule {
+  id          String   @id @default(cuid())
+  name        String
+  description String?
+  isActive    Boolean  @default(true)
+
+  // Trigger conditions
+  triggerType AutomationTrigger
+  triggerConfig Json // Flexible condition matching
+
+  // Actions
+  actions     Json // Array of actions to execute
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("automation_rules")
+}
+
+enum AutomationTrigger {
+  LEAD_STATUS_CHANGED
+  ENROLLMENT_EXPIRING
+  PAYMENT_MISSED
+  LABEL_ADDED
+  COMPLIANCE_FLAGGED
+  ENROLLMENT_CREATED
+}
